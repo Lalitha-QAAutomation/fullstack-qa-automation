@@ -1,9 +1,11 @@
 
-name: Fullstack QA Automation CI
+name: Backend QA Automation
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
 
 jobs:
   backend-tests:
@@ -19,10 +21,24 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres -d employee_qa_db"
+          --health-cmd "pg_isready -U postgres"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+
+      rabbitmq:
+        image: rabbitmq:4-management
+        env:
+          RABBITMQ_DEFAULT_USER: qa
+          RABBITMQ_DEFAULT_PASS: qa_password
+        ports:
+          - 5672:5672
+          - 15672:15672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 10
 
     env:
       PGHOST: localhost
@@ -31,12 +47,13 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
       PORT: 3000
+      RABBITMQ_URL: amqp://qa:qa_password@localhost:5672
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -46,35 +63,42 @@ jobs:
         run: npm ci
 
       - name: Initialize database schema
-        run: psql -v ON_ERROR_STOP=1  -f db/schema.sql
+        run: psql -v ON_ERROR_STOP=1 -f db/schema.sql
 
-      - name: Initialize database triggers
+      - name: Create database triggers
         run: psql -v ON_ERROR_STOP=1 -f db/triggers.sql
 
-      - name: Initialize stored procedures
+      - name: Create stored procedures
         run: psql -v ON_ERROR_STOP=1 -f db/procedures.sql
 
-      - name: Apply database migrations
-        run: psql -v ON_ERROR_STOP=1 -f db/migrations/001_add_employment_status.sql
+      - name: Apply database migration
+        run: |
+          psql -v ON_ERROR_STOP=1 \
+            -f db/migrations/001_add_employment_status.sql
 
-      - name: Start Express API
+      - name: Create processed events table
+        run: psql -v ON_ERROR_STOP=1 -f db/events.sql
+
+      - name: Verify RabbitMQ connection
+        run: |
+          node -e "require('./app/messaging/connection').connectRabbitMQ().then(async connection => { console.log('RabbitMQ connected successfully'); await connection.close(); }).catch(error => { console.error(error); process.exitCode = 1; })"
+
+      - name: Start Express API server
         run: |
           node app/server.js > server.log 2>&1 &
-          echo $! > server.pid
 
-      - name: Wait for API health check
-        run: |
           for i in {1..30}; do
-            if curl --fail --silent http://localhost:3000/health; then
-              echo "API is ready"
+            if curl -fsS http://localhost:3000/health; then
+              echo "API server is ready"
               exit 0
             fi
-            sleep 1
+            sleep 2
           done
+
           cat server.log
           exit 1
 
-      - name: Run all automated tests
+      - name: Run automated backend tests
         run: |
           mkdir -p test-results
           npm run test:report
@@ -83,15 +107,12 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-test-report
+          name: backend-test-results
           path: test-results/results.xml
-          if-no-files-found: warn
 
       - name: Upload server logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: express-server-logs
+          name: server-logs
           path: server.log
-          if-no-files-found: ignore
-
