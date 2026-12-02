@@ -1,5 +1,6 @@
 
 const express = require('express');
+const helmet = require('helmet');
 const pool = require('../db/connection');
 const {
     normalizeEmployeeData,
@@ -7,7 +8,8 @@ const {
 } = require('./services/employeeService');
 
 const app = express();
-
+app.disable('x-powered-by');
+app.use(helmet());
 app.use(express.json());
 
 // Health check endpoint
@@ -172,7 +174,12 @@ app.patch('/employees/:id/status', async (req, res) => {
         }
     }
 });
-
+// Handle undefined routes with a JSON response
+app.use((req, res) => {
+    res.status(404).json({
+        error: 'Route not found'
+    });
+});
 
 // Start the API server
 const PORT = process.env.PORT || 3000;
